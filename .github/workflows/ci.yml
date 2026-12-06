@@ -6,10 +6,18 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   verify:
-    name: Build and typecheck
+    name: Lint, typecheck, and build
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     strategy:
       matrix:
         node-version: [20, 22]
@@ -21,14 +29,17 @@ jobs:
           cache: npm
       - name: Install locked dependencies
         run: npm ci
-      - name: Build all workspaces
-        run: npm run build
+      - name: Check formatting and lint rules
+        run: npm run lint
       - name: Check types
         run: npm run typecheck
+      - name: Build all workspaces
+        run: npm run build
 
   test:
-    name: Tests and formatting
+    name: API unit and integration tests
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     needs: verify
     steps:
       - uses: actions/checkout@v4
@@ -40,12 +51,11 @@ jobs:
         run: npm ci
       - name: Run API tests
         run: npm run test:api
-      - name: Check source formatting
-        run: npm run format:check
 
   mongo:
     name: Real MongoDB integration
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     needs: verify
     services:
       mongodb:
