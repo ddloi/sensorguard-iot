@@ -1,6 +1,7 @@
 import { FastifyInstance } from 'fastify';
 import { ingestTelemetry } from './ingest';
 import { logger } from '../utils/logger';
+import { RateLimiter } from '../utils/rate-limit';
 
 /** One overheat sample for the dashboard demo; MOTOR-001 critical threshold is 85°C. */
 export const OVERHEAT_SAMPLE = {
@@ -17,7 +18,17 @@ export const OVERHEAT_SAMPLE = {
  * needs the device key. The payload is fixed: callers cannot write arbitrary telemetry here.
  */
 export async function demoRoutes(fastify: FastifyInstance) {
-  fastify.post('/api/demo/overheat', async (_request, reply) => {
+  const demoLimiter = new RateLimiter({ windowMs: 60_000, maxRequests: 20, maxEntries: 1000 });
+
+  fastify.post('/api/demo/overheat', async (request, reply) => {
+    const rateLimit = demoLimiter.consume(`demo:${request.ip}`);
+    if (!rateLimit.allowed) {
+      return reply
+        .status(429)
+        .header('Retry-After', String(rateLimit.retryAfterSeconds))
+        .send({ error: 'Too many demo requests; try again shortly' });
+    }
+
     try {
       const result = await ingestTelemetry(OVERHEAT_SAMPLE);
       if (result.status === 'not_found') {

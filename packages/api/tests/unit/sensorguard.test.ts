@@ -99,6 +99,30 @@ describe('Sensor Data Validation', () => {
       expect(ingestSchema.safeParse(invalid).success).toBe(false);
     }
   });
+  it('rejects unsafe deviceId characters, empty units, and oversized batches', () => {
+    expect(ingestSchema.safeParse({ deviceId: '$ne', readings: [reading] }).success).toBe(false);
+    expect(
+      ingestSchema.safeParse({
+        deviceId: 'MOTOR-001',
+        readings: [{ ...reading, unit: '   ' }],
+      }).success,
+    ).toBe(false);
+    expect(
+      ingestSchema.safeParse({
+        deviceId: 'MOTOR-001',
+        readings: Array.from({ length: 101 }, () => reading),
+      }).success,
+    ).toBe(false);
+  });
+  it('accepts an optional idempotencyKey and trims deviceId', () => {
+    const parsed = ingestSchema.parse({
+      deviceId: ' MOTOR-001 ',
+      idempotencyKey: 'batch-123',
+      readings: [reading],
+    });
+    expect(parsed.deviceId).toBe('MOTOR-001');
+    expect(parsed.idempotencyKey).toBe('batch-123');
+  });
 });
 
 // ─── Incident Timeline Logic Tests ───────────────────────────────────────────

@@ -24,10 +24,18 @@ import { getServiceHealth } from './services/health';
 export async function buildServer() {
   const fastify = Fastify({
     logger: false,
+    bodyLimit: 128 * 1024,
   });
 
+  const corsOrigin =
+    env.CORS_ORIGIN === '*'
+      ? true
+      : env.CORS_ORIGIN.split(',')
+          .map((origin) => origin.trim())
+          .filter(Boolean);
+
   await fastify.register(cors, {
-    origin: true, // Allow all origins in dev
+    origin: corsOrigin,
     methods: ['GET', 'POST', 'PATCH', 'DELETE'],
   });
 

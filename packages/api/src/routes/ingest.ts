@@ -1,4 +1,4 @@
-import { timingSafeEqual } from 'node:crypto';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { FastifyInstance } from 'fastify';
 import { ingestSchema, type IngestPayload } from '../domain/telemetry';
 import { needsThresholdCheck } from '../domain/threshold';
@@ -8,6 +8,7 @@ import { env } from '../config/env';
 import { datadogMetrics } from '../config/datadog';
 import { wsManager } from '../utils/websocket';
 import { logger } from '../utils/logger';
+import { RateLimiter } from '../utils/rate-limit';
 
 interface DeviceContext {
   location: string;
@@ -20,6 +21,7 @@ interface CachedThresholds {
   rules: IThreshold[];
   cachedAt: number;
 }
+const MAX_CACHE_ENTRIES = 2000;
 const deviceContextCache = new Map<string, DeviceContext>();
 const thresholdCache = new Map<string, CachedThresholds>();
 const lastSeenThrottleCache = new Map<string, number>();
@@ -33,22 +35,91 @@ export type IngestResult =
   | { status: 'ok'; deviceId: string; readingsCount: number; timestamp: string; queued: boolean }
   | { status: 'not_found'; deviceId: string };
 
-/** Constant-time comparison of the x-device-key header with DEVICE_API_KEY. */
-export function isDeviceKeyValid(expected: string | undefined, provided: unknown): boolean {
-  if (!expected) return true;
-  if (typeof provided !== 'string') return false;
-  const a = Buffer.from(expected);
-  const b = Buffer.from(provided);
-  return a.length === b.length && timingSafeEqual(a, b);
+const SHA256_PREFIX = 'sha256:';
+const SHA256_HEX_RE = /^sha256:[0-9a-f]{64}$/i;
+
+function digestKey(value: string): Buffer {
+  return createHash('sha256').update(value, 'utf8').digest();
+}
+
+function toExpectedDigest(expected: string): Buffer {
+  if (SHA256_HEX_RE.test(expected)) {
+    return Buffer.from(expected.slice(SHA256_PREFIX.length), 'hex');
+  }
+  return digestKey(expected);
+}
+
+/**
+ * Constant-time comparison of the x-device-key header against configured device keys.
+ * Hashes inputs with SHA-256 so buffer lengths always match (avoiding length side-channels)
+ * and evaluates every active/previous key to support zero-downtime key rotation.
+ */
+export function isDeviceKeyValid(
+  expected: string | ReadonlyArray<string | undefined> | undefined,
+  provided: unknown,
+): boolean {
+  const candidates = (Array.isArray(expected) ? expected : [expected]).filter(
+    (key): key is string => typeof key === 'string' && key.length > 0,
+  );
+  if (candidates.length === 0) return true;
+  if (typeof provided !== 'string' || provided.length === 0) return false;
+
+  const providedDigest = digestKey(provided);
+  let matched = false;
+  for (const candidate of candidates) {
+    const candidateDigest = toExpectedDigest(candidate);
+    if (timingSafeEqual(candidateDigest, providedDigest)) {
+      matched = true;
+    }
+  }
+  return matched;
+}
+
+function getConfiguredDeviceKeys(): string[] {
+  return [env.DEVICE_API_KEY, env.DEVICE_API_KEY_PREVIOUS].filter(
+    (key): key is string => typeof key === 'string' && key.length > 0,
+  );
+}
+
+function setBounded<K, V>(map: Map<K, V>, key: K, value: V): void {
+  if (!map.has(key) && map.size >= MAX_CACHE_ENTRIES) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey !== undefined) map.delete(oldestKey);
+  }
+  map.set(key, value);
 }
 
 export async function ingestRoutes(fastify: FastifyInstance) {
-  if (!env.DEVICE_API_KEY) {
+  const configuredKeys = getConfiguredDeviceKeys();
+  if (configuredKeys.length === 0) {
     logger.warn('DEVICE_API_KEY is not set: POST /api/ingest accepts any caller (local demo only)');
   }
 
+  const windowMs = env.INGEST_RATE_LIMIT_WINDOW_MS ?? 60_000;
+  const ipLimiter = new RateLimiter({
+    windowMs,
+    maxRequests: env.INGEST_RATE_LIMIT_MAX ?? 600,
+    maxEntries: 5000,
+  });
+  const deviceLimiter = new RateLimiter({
+    windowMs,
+    maxRequests: env.INGEST_DEVICE_RATE_LIMIT_MAX ?? 120,
+    maxEntries: 5000,
+  });
+
   fastify.post('/api/ingest', async (request, reply) => {
-    if (!isDeviceKeyValid(env.DEVICE_API_KEY, request.headers['x-device-key'])) {
+    const ipLimit = ipLimiter.consume(`ip:${request.ip}`);
+    if (!ipLimit.allowed) {
+      datadogMetrics.increment('sensor.ingest.rate_limited', 1, ['scope:ip']);
+      return reply
+        .status(429)
+        .header('Retry-After', String(ipLimit.retryAfterSeconds))
+        .header('X-RateLimit-Limit', String(ipLimit.limit))
+        .header('X-RateLimit-Remaining', '0')
+        .send({ error: 'Rate limit exceeded' });
+    }
+
+    if (!isDeviceKeyValid(getConfiguredDeviceKeys(), request.headers['x-device-key'])) {
       return reply.status(401).send({ error: 'Missing or invalid device key' });
     }
 
@@ -60,12 +131,30 @@ export async function ingestRoutes(fastify: FastifyInstance) {
       });
     }
 
+    const deviceLimit = deviceLimiter.consume(`device:${parseResult.data.deviceId}`);
+    if (!deviceLimit.allowed) {
+      datadogMetrics.increment('sensor.ingest.rate_limited', 1, [
+        'scope:device',
+        `device:${parseResult.data.deviceId}`,
+      ]);
+      return reply
+        .status(429)
+        .header('Retry-After', String(deviceLimit.retryAfterSeconds))
+        .header('X-RateLimit-Limit', String(deviceLimit.limit))
+        .header('X-RateLimit-Remaining', '0')
+        .send({ error: 'Device rate limit exceeded' });
+    }
+
     try {
       const result = await ingestTelemetry(parseResult.data);
       if (result.status === 'not_found') {
         return reply.status(404).send({ error: 'Device ' + result.deviceId + ' not found' });
       }
-      return reply.status(200).send(result);
+      return reply
+        .status(200)
+        .header('X-RateLimit-Limit', String(deviceLimit.limit))
+        .header('X-RateLimit-Remaining', String(deviceLimit.remaining))
+        .send(result);
     } catch (error) {
       logger.error('Ingest failed', {
         deviceId: parseResult.data.deviceId,
@@ -112,7 +201,7 @@ async function getDeviceContext(deviceId: string): Promise<DeviceContext | undef
     hasActiveWarning: Boolean(activeWarning),
     cachedAt: Date.now(),
   };
-  deviceContextCache.set(deviceId, context);
+  setBounded(deviceContextCache, deviceId, context);
   return context;
 }
 
@@ -123,7 +212,7 @@ async function getThresholds(deviceId: string, deviceType: string): Promise<IThr
     $or: [{ deviceId }, { deviceId: '*', deviceType }],
     enabled: true,
   }).lean<IThreshold[]>();
-  thresholdCache.set(deviceId, { rules, cachedAt: Date.now() });
+  setBounded(thresholdCache, deviceId, { rules, cachedAt: Date.now() });
   return rules;
 }
 
@@ -149,7 +238,7 @@ async function persistReadings(
 
   const lastSeenTime = lastSeenThrottleCache.get(deviceId) || 0;
   if (Date.now() - lastSeenTime > LAST_SEEN_THROTTLE_MS) {
-    lastSeenThrottleCache.set(deviceId, Date.now());
+    setBounded(lastSeenThrottleCache, deviceId, Date.now());
     Device.updateOne({ _id: deviceId }, { $set: { lastSeen: now } }).catch((err) => {
       logger.warn('Failed to update device lastSeen', { deviceId, error: err.message });
     });

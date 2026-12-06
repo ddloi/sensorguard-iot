@@ -1,5 +1,7 @@
 import type { PipelineStage } from 'mongoose';
 import { FastifyInstance } from 'fastify';
+import { z } from 'zod';
+import { deviceIdSchema } from '../domain/telemetry';
 import { SensorData, Device } from '../models';
 
 interface DeviceTelemetry {
@@ -16,35 +18,55 @@ interface DeviceTelemetry {
 }
 const ANALYTICS_CACHE_TTL_MS = 2500;
 const DEVICE_HEALTH_CACHE_TTL_MS = 2000;
+const MAX_ANALYTICS_CACHE_ENTRIES = 500;
 const analyticsCache = new Map<string, { data: unknown; expiry: number }>();
+
+const timeseriesQuerySchema = z.object({
+  deviceId: deviceIdSchema,
+  sensorType: z.enum(['temperature', 'vibration', 'pressure', 'rpm']),
+  minutes: z.coerce.number().int().min(1).max(10_080).default(30),
+  bucketSeconds: z.coerce.number().int().min(1).max(3600).default(10),
+});
+
+const anomalyQuerySchema = z.object({
+  minutes: z.coerce.number().int().min(1).max(1440).default(10),
+  zThreshold: z.coerce.number().finite().min(0.1).max(20).default(2),
+});
 
 function getCached<T>(key: string): T | null {
   const item = analyticsCache.get(key);
   if (item && item.expiry > Date.now()) {
     return item.data as T;
   }
+  if (item) analyticsCache.delete(key);
   return null;
 }
 
 function setCache<T>(key: string, data: T, ttlMs = ANALYTICS_CACHE_TTL_MS): void {
-  analyticsCache.set(key, { data, expiry: Date.now() + ttlMs });
+  const now = Date.now();
+  if (!analyticsCache.has(key) && analyticsCache.size >= MAX_ANALYTICS_CACHE_ENTRIES) {
+    for (const [k, entry] of analyticsCache) {
+      if (entry.expiry <= now) analyticsCache.delete(k);
+    }
+    while (analyticsCache.size >= MAX_ANALYTICS_CACHE_ENTRIES) {
+      const oldestKey = analyticsCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      analyticsCache.delete(oldestKey);
+    }
+  }
+  analyticsCache.set(key, { data, expiry: now + ttlMs });
 }
 
 export async function analyticsRoutes(fastify: FastifyInstance) {
-  fastify.get<{
-    Querystring: {
-      deviceId: string;
-      sensorType: string;
-      minutes?: string;
-      bucketSeconds?: string;
-    };
-  }>('/api/analytics/timeseries', async (request, reply) => {
-    const { deviceId, sensorType, minutes = '30', bucketSeconds = '10' } = request.query;
-
-    if (!deviceId || !sensorType) {
-      return reply.status(400).send({ error: 'deviceId and sensorType required' });
+  fastify.get('/api/analytics/timeseries', async (request, reply) => {
+    const parsed = timeseriesQuerySchema.safeParse(request.query);
+    if (!parsed.success) {
+      return reply
+        .status(400)
+        .send({ error: 'Invalid timeseries query parameters', details: parsed.error.issues });
     }
 
+    const { deviceId, sensorType, minutes, bucketSeconds } = parsed.data;
     const cacheKey = `timeseries:${deviceId}:${sensorType}:${minutes}:${bucketSeconds}`;
     const cached = getCached<{ deviceId: string; sensorType: string; data: unknown[] }>(cacheKey);
     if (cached) {
@@ -93,12 +115,15 @@ export async function analyticsRoutes(fastify: FastifyInstance) {
     return reply.send(responsePayload);
   });
 
-  fastify.get<{
-    Querystring: { minutes?: string; zThreshold?: string };
-  }>('/api/analytics/anomalies', async (request, reply) => {
-    const minutes = parseInt(request.query.minutes || '10', 10);
-    const zThreshold = parseFloat(request.query.zThreshold || '2');
+  fastify.get('/api/analytics/anomalies', async (request, reply) => {
+    const parsed = anomalyQuerySchema.safeParse(request.query);
+    if (!parsed.success) {
+      return reply
+        .status(400)
+        .send({ error: 'Invalid anomalies query parameters', details: parsed.error.issues });
+    }
 
+    const { minutes, zThreshold } = parsed.data;
     const pipeline = buildAnomalyPipeline(minutes, zThreshold);
 
     const anomalies = await SensorData.aggregate(pipeline);
@@ -114,11 +139,12 @@ export function buildTimeSeriesPipeline({
 }: {
   deviceId: string;
   sensorType: string;
-  minutes: string;
-  bucketSeconds: string;
+  minutes: string | number;
+  bucketSeconds: string | number;
 }): PipelineStage[] {
-  const lookback = parseInt(minutes, 10) * 60 * 1000;
-  const bucket = parseInt(bucketSeconds, 10);
+  const lookbackMinutes = typeof minutes === 'number' ? minutes : parseInt(minutes, 10);
+  const bucket = typeof bucketSeconds === 'number' ? bucketSeconds : parseInt(bucketSeconds, 10);
+  const lookback = lookbackMinutes * 60 * 1000;
 
   return [
     {

@@ -1,5 +1,11 @@
 import { FastifyInstance } from 'fastify';
+import { z } from 'zod';
+import { deviceIdSchema } from '../domain/telemetry';
 import { Device } from '../models';
+
+const deviceStatusBodySchema = z.object({
+  status: z.enum(['online', 'warning', 'critical', 'offline', 'maintenance']),
+});
 
 /**
  * DEVICE ROUTES — Dashboard reads device info from here.
@@ -18,7 +24,12 @@ export async function deviceRoutes(fastify: FastifyInstance) {
 
   // Get single device
   fastify.get<{ Params: { id: string } }>('/api/devices/:id', async (request, reply) => {
-    const device = await Device.findById(request.params.id).lean();
+    const idResult = deviceIdSchema.safeParse(request.params.id);
+    if (!idResult.success) {
+      return reply.status(400).send({ error: 'Invalid device ID' });
+    }
+
+    const device = await Device.findById(idResult.data).lean();
     if (!device) {
       return reply.status(404).send({ error: 'Device not found' });
     }
@@ -26,21 +37,24 @@ export async function deviceRoutes(fastify: FastifyInstance) {
   });
 
   // Update device status (manual override from dashboard)
-  fastify.patch<{ Params: { id: string }; Body: { status: string } }>(
+  fastify.patch<{ Params: { id: string }; Body: unknown }>(
     '/api/devices/:id',
     async (request, reply) => {
-      const { status } = request.body;
-      const validStatuses = ['online', 'warning', 'critical', 'offline', 'maintenance'];
+      const idResult = deviceIdSchema.safeParse(request.params.id);
+      if (!idResult.success) {
+        return reply.status(400).send({ error: 'Invalid device ID' });
+      }
 
-      if (!validStatuses.includes(status)) {
-        return reply
-          .status(400)
-          .send({ error: `Invalid status. Must be one of: ${validStatuses.join(', ')}` });
+      const bodyResult = deviceStatusBodySchema.safeParse(request.body);
+      if (!bodyResult.success) {
+        return reply.status(400).send({
+          error: 'Invalid status. Must be one of: online, warning, critical, offline, maintenance',
+        });
       }
 
       const device = await Device.findByIdAndUpdate(
-        request.params.id,
-        { $set: { status } },
+        idResult.data,
+        { $set: { status: bodyResult.data.status } },
         { new: true },
       );
 

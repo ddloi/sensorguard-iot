@@ -1,8 +1,15 @@
+import { createHash } from 'node:crypto';
 import Fastify, { FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
-  env: { DEVICE_API_KEY: undefined as string | undefined },
+  env: {
+    DEVICE_API_KEY: undefined as string | undefined,
+    DEVICE_API_KEY_PREVIOUS: undefined as string | undefined,
+    INGEST_RATE_LIMIT_WINDOW_MS: 60_000,
+    INGEST_RATE_LIMIT_MAX: 600,
+    INGEST_DEVICE_RATE_LIMIT_MAX: 120,
+  },
   findDevice: vi.fn(),
   updateDevice: vi.fn(),
   alertExists: vi.fn(),
@@ -62,6 +69,10 @@ const post = (deviceId: string, value: number, headers: Record<string, string> =
 beforeEach(async () => {
   vi.resetAllMocks();
   mocks.env.DEVICE_API_KEY = undefined;
+  mocks.env.DEVICE_API_KEY_PREVIOUS = undefined;
+  mocks.env.INGEST_RATE_LIMIT_WINDOW_MS = 60_000;
+  mocks.env.INGEST_RATE_LIMIT_MAX = 600;
+  mocks.env.INGEST_DEVICE_RATE_LIMIT_MAX = 120;
   deviceStatus = 'online';
   mocks.findDevice.mockImplementation((id: string) => ({
     lean: async () =>
@@ -133,6 +144,41 @@ describe('POST /api/ingest', () => {
     expect(mocks.insertMany).not.toHaveBeenCalled();
     expect((await post('MOTOR-A4', 60, { 'x-device-key': KEY })).statusCode).toBe(200);
   });
+
+  it('supports key rotation via DEVICE_API_KEY_PREVIOUS', async () => {
+    const oldKey = 'previous-device-key-987654';
+    mocks.env.DEVICE_API_KEY = KEY;
+    mocks.env.DEVICE_API_KEY_PREVIOUS = oldKey;
+    expect((await post('MOTOR-A5', 60, { 'x-device-key': oldKey })).statusCode).toBe(200);
+    expect((await post('MOTOR-A5', 60, { 'x-device-key': KEY })).statusCode).toBe(200);
+    expect(
+      (await post('MOTOR-A5', 60, { 'x-device-key': 'invalid-key-00000000' })).statusCode,
+    ).toBe(401);
+  });
+
+  it('rate limits bursty ingestion per device with 429 and Retry-After', async () => {
+    const limitedApp = Fastify();
+    mocks.env.INGEST_DEVICE_RATE_LIMIT_MAX = 2;
+    await limitedApp.register(ingestRoutes);
+    try {
+      const send = () =>
+        limitedApp.inject({
+          method: 'POST',
+          url: '/api/ingest',
+          payload: {
+            deviceId: 'MOTOR-RL1',
+            readings: [{ sensorType: 'temperature', value: 60, unit: 'celsius' }],
+          },
+        });
+      expect((await send()).statusCode).toBe(200);
+      expect((await send()).statusCode).toBe(200);
+      const blocked = await send();
+      expect(blocked.statusCode).toBe(429);
+      expect(blocked.headers['retry-after']).toBeDefined();
+    } finally {
+      await limitedApp.close();
+    }
+  });
 });
 
 describe('POST /api/demo/overheat', () => {
@@ -152,10 +198,19 @@ describe('POST /api/demo/overheat', () => {
 describe('Device key comparison', () => {
   it('accepts any caller when no key is configured', () => {
     expect(isDeviceKeyValid(undefined, undefined)).toBe(true);
+    expect(isDeviceKeyValid([undefined, ''], undefined)).toBe(true);
   });
-  it('requires an exact match when a key is configured', () => {
+  it('requires an exact match when a key is configured (regardless of length mismatch)', () => {
     expect(isDeviceKeyValid(KEY, KEY)).toBe(true);
     expect(isDeviceKeyValid(KEY, KEY.slice(0, -1))).toBe(false);
+    expect(isDeviceKeyValid(KEY, `${KEY}-extra`)).toBe(false);
+    expect(isDeviceKeyValid(KEY, '')).toBe(false);
     expect(isDeviceKeyValid(KEY, ['array'])).toBe(false);
+  });
+  it('accepts sha256-hashed keys and rotated key lists', () => {
+    const hashed = `sha256:${createHash('sha256').update(KEY).digest('hex')}`;
+    expect(isDeviceKeyValid(hashed, KEY)).toBe(true);
+    expect(isDeviceKeyValid(hashed, 'wrong-key')).toBe(false);
+    expect(isDeviceKeyValid(['new-key-0123456789', hashed], KEY)).toBe(true);
   });
 });
