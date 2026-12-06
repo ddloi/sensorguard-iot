@@ -373,6 +373,6 @@ async function recordMitigation(
   datadogMetrics.increment('remediation.executed', 1, [
     `device:${deviceId}`,
     `sensor_type:${sensorType}`,
-    `action:${remediationAction.substring(0, 30)}`,
+    `action:auto_${sensorType}`,
   ]);
 }

@@ -1,11 +1,11 @@
 {
-  "description": "Monitor mẫu cho SensorGuard. Chỉ dùng metric mà packages/api thật sự gửi (tiền tố sensorguard.). Import từng monitor: Monitors > New Monitor > Import from JSON.",
+  "description": "Monitor mẫu cho SensorGuard kèm Runbook vận hành. Chỉ dùng metric mà packages/api thật sự gửi (tiền tố sensorguard.). Import từng monitor: Monitors > New Monitor > Import from JSON.",
   "monitors": [
     {
       "name": "[SensorGuard] Vượt ngưỡng critical",
       "type": "metric alert",
       "query": "sum(last_5m):sum:sensorguard.sensor.threshold.exceeded{env:development,severity:critical} by {device}.as_count() > 0",
-      "message": "Thiết bị {{device.name}} vượt ngưỡng critical. Kiểm tra metrics, Logs và APM, đối chiếu nhật ký trước khi kết luận phục hồi.",
+      "message": "Thiết bị {{device.name}} vượt ngưỡng critical.\n\n### Runbook\n- **Tác động:** Thiết bị có nguy cơ quá nhiệt/quá tải và chuyển sang trạng thái `critical` hoặc `maintenance`.\n- **Kiểm tra nhanh:**\n  1. Mở Logs Explorer lọc `service:sensorguard device:{{device.name}}` và kiểm tra tab **Trace**.\n  2. Kiểm tra `GET /api/incidents` để xác nhận RemediationWorker đã mở sự cố và kích hoạt giảm tải.\n- **Xử lý:** Theo dõi xác minh phục hồi tự động (~13–48 giây). Nếu sự cố chuyển `investigating` (escalated), kiểm tra cảm biến ngoài hiện trường rồi bấm **Kiểm tra phục hồi lại** trên dashboard.\n- **Phục hồi:** Monitor tự về `OK` khi không còn vi phạm `critical` trong cửa sổ 5 phút gần nhất.",
       "tags": ["env:development", "service:sensorguard", "team:reliops"],
       "options": {
         "thresholds": {
@@ -22,7 +22,7 @@
       "name": "[SensorGuard] Ngừng nhận dữ liệu cảm biến",
       "type": "metric alert",
       "query": "sum(last_5m):sum:sensorguard.sensor.ingest.count{env:development}.as_count() < 1",
-      "message": "Không có mẫu dữ liệu nào trong 5 phút. Kiểm tra simulator/thiết bị, API và kết nối MongoDB, Redis.",
+      "message": "Không có mẫu dữ liệu nào được tiếp nhận trong 5 phút.\n\n### Runbook\n- **Tác động:** Toàn bộ pipeline giám sát mất dữ liệu mới; DeviceHealthWorker sẽ đánh dấu thiết bị `offline` sau 30 giây.\n- **Kiểm tra nhanh:**\n  1. Kiểm tra `/health` (`mongodb`, `redis`) và log của API/Simulator.\n  2. Kiểm tra lỗi xác thực `401` (nếu vừa xoay vòng `DEVICE_API_KEY`) hoặc `429` (rate limit `sensorguard.sensor.ingest.rate_limited`).\n- **Xử lý:** Khởi động lại simulator/service hoặc cập nhật `DEVICE_API_KEY`/`DEVICE_API_KEY_PREVIOUS` và kiểm tra kết nối MongoDB Atlas, Redis.\n- **Phục hồi:** Monitor tự về `OK` khi `sensorguard.sensor.ingest.count` ≥ 1 trong cửa sổ 5 phút.",
       "tags": ["env:development", "service:sensorguard", "team:reliops"],
       "options": {
         "thresholds": {
@@ -39,7 +39,7 @@
       "name": "[SensorGuard] Thiết bị mất kết nối",
       "type": "metric alert",
       "query": "max(last_5m):max:sensorguard.device.count{env:development,status:offline} > 0",
-      "message": "{{value}} thiết bị không gửi dữ liệu quá 30 giây (DeviceHealthWorker đã chuyển sang offline).",
+      "message": "{{value}} thiết bị không gửi dữ liệu quá 30 giây (DeviceHealthWorker đã chuyển sang offline).\n\n### Runbook\n- **Tác động:** Thiếu telemetry từ một hoặc nhiều thiết bị; dashboard hiển thị trạng thái ngoại tuyến.\n- **Kiểm tra nhanh:**\n  1. Gọi `GET /api/devices` xem thiết bị nào có `status: offline` và `lastSeen` cũ.\n  2. Lọc Logs `service:sensorguard \"Device marked offline\"` để xem thời lượng mất tín hiệu.\n- **Xử lý:** Kiểm tra tiến trình simulator hoặc kết nối mạng thiết bị tới `POST /api/ingest`; xác nhận không bị chặn bởi rate limit hoặc sai `x-device-key`.\n- **Phục hồi:** DeviceHealthWorker tự chuyển thiết bị về `online` và gửi `device.count{status:offline}=0` khi dữ liệu mới tới.",
       "tags": ["env:development", "service:sensorguard", "team:reliops"],
       "options": {
         "thresholds": {
@@ -55,7 +55,7 @@
       "name": "[SensorGuard] Job hàng đợi xử lý chậm",
       "type": "metric alert",
       "query": "avg(last_5m):max:sensorguard.queue.job.duration{env:development} by {queue} > 5000",
-      "message": "Hàng đợi {{queue.name}} xử lý job mất {{value}} ms. Kiểm tra Redis và MongoDB.",
+      "message": "Hàng đợi {{queue.name}} xử lý job mất {{value}} ms.\n\n### Runbook\n- **Tác động:** Phát hiện ngưỡng, gửi cảnh báo hoặc xác minh phục hồi bị trễ; có thể làm tăng `sensorguard.queue.job.lag` hoặc kích hoạt retry/dead-letter.\n- **Kiểm tra nhanh:**\n  1. Kiểm tra APM trace cho span MongoDB và BullMQ của queue `{{queue.name}}`.\n  2. Kiểm tra metric `sensorguard.queue.job.lag`, `sensorguard.queue.job.failed` và `sensorguard.queue.job.dead_letter`.\n- **Xử lý:** Kiểm tra độ trễ MongoDB Atlas / Redis (Upstash quota hoặc Render Key Value) và lưu lượng batch đầu vào tại `/api/ingest`.\n- **Phục hồi:** Độ trễ xử lý tối đa của job giảm xuống dưới 2.000 ms (warning) và 5.000 ms (critical).",
       "tags": ["env:development", "service:sensorguard", "team:reliops"],
       "options": {
         "thresholds": {
@@ -72,7 +72,7 @@
       "name": "[SensorGuard] Xử lý sự cố quá 30 giây",
       "type": "metric alert",
       "query": "max(last_15m):max:sensorguard.incident.duration{env:development} > 30",
-      "message": "Một sự cố mất {{value}} giây mới được xác nhận phục hồi (mục tiêu dưới 30 giây).\n\nNếu sự cố bị escalate, kỹ sư vận hành cần kiểm tra và bấm \"Kiểm tra phục hồi lại\".",
+      "message": "Một sự cố mất {{value}} giây mới được xác nhận phục hồi (mục tiêu dưới 30 giây).\n\n### Runbook\n- **Tác động:** Thời gian khôi phục thiết bị vượt SLA demo 30 giây (thường do vòng thử lại `verify-recovery` mỗi 8 giây hoặc telemetry an toàn chưa về kịp).\n- **Kiểm tra nhanh:**\n  1. Mở `GET /api/incidents` xem timeline sự cố (`remediation_triggered` → `recovery_confirmed` / `escalated`).\n  2. Lọc Logs `service:sensorguard \"Incident resolved\"` hoặc `\"Dead-letter job\"` để đối chiếu trace.\n- **Xử lý:** Kiểm tra xem thiết bị có tiếp tục gửi giá trị vượt ngưỡng hay đã dừng gửi mẫu mới; nếu sự cố bị escalate (`investigating`), bấm **Kiểm tra phục hồi lại** khi telemetry an toàn.\n- **Phục hồi:** Các sự cố tiếp theo hoàn tất dưới 20 giây (warning) / 30 giây (critical) và cửa sổ 15 phút qua ngưỡng.",
       "tags": ["env:development", "service:sensorguard", "team:reliops"],
       "options": {
         "thresholds": {

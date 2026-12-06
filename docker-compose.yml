@@ -37,7 +37,7 @@ services:
       API_PORT: '3001'
       DD_AGENT_HOST: datadog
       DD_TRACE_AGENT_URL: http://datadog:8126
-      DD_SERVICE: sensorguard-api
+      DD_SERVICE: ${DD_SERVICE:-sensorguard}
       DD_ENV: ${DD_ENV:-development}
       NODE_ENV: production
     ports:
@@ -46,7 +46,7 @@ services:
       datadog:
         condition: service_healthy
     labels:
-      com.datadoghq.ad.logs: '[{"source":"nodejs","service":"sensorguard-api"}]'
+      com.datadoghq.ad.logs: '[{"source":"nodejs","service":"sensorguard"}]'
     restart: unless-stopped
     healthcheck:
       test:

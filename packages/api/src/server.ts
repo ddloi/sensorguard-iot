@@ -4,6 +4,7 @@ import websocket from '@fastify/websocket';
 import mongoose from 'mongoose';
 import { env } from './config/env';
 import { connectDatabase, disconnectDatabase } from './config/database';
+import { flushMetrics } from './config/datadog';
 import { initQueues, getQueues, closeQueues } from './queues';
 import { startThresholdWorker } from './workers/threshold.worker';
 import { startAlertWorker } from './workers/alert.worker';
@@ -131,6 +132,7 @@ export async function buildServer() {
   fastify.addHook('onClose', async () => {
     await Promise.allSettled(workers.map((worker) => worker.close()));
     await closeQueues();
+    await flushMetrics();
     await disconnectRedis();
     await disconnectDatabase();
   });
