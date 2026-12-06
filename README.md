@@ -84,9 +84,13 @@ Then set `UPSTASH_REDIS_URL=redis://localhost:6379` in `.env`. TLS follows the U
 
 Without Docker, Windows users with an Ubuntu WSL distro can install Redis there once (`sudo apt install redis-server`) and keep it running in a separate terminal with `npm run redis:wsl`; WSL forwards `localhost:6379` to Windows.
 
-### Device key
+### Device key, rotation, and ingestion protection
 
-Set `DEVICE_API_KEY` in `.env` to require the header `x-device-key` on `POST /api/ingest`; the simulator sends it automatically. The dashboard demo button calls `POST /api/demo/overheat`, which injects a fixed MOTOR-001 sample on the server, so the browser never holds the key. When the variable is empty, ingest stays open for local demos and the API logs a warning.
+Set `DEVICE_API_KEY` in `.env` to require the header `x-device-key` on `POST /api/ingest`; the simulator sends it automatically. Keys are verified with SHA-256 constant-time comparison (`crypto.timingSafeEqual`), supporting raw secrets (`>=16` chars) or `sha256:<64-hex>` digests plus `DEVICE_API_KEY_PREVIOUS` for zero-downtime key rotation. `POST /api/ingest` enforces bounded per-IP and per-device rate limiting (`429` + `Retry-After`) and `x-idempotency-key` batch deduplication. The dashboard demo button calls `POST /api/demo/overheat`, which injects a fixed MOTOR-001 sample on the server, so the browser never holds the key. When no key is configured, ingest stays open for local demos and the API logs a warning.
+
+### Queue reliability
+
+BullMQ queues (`threshold-check`, `alert-process`, `remediation`) retry transient errors (`attempts: 3`, exponential backoff) and capture exhausted jobs in a passive `dead-letter` queue with zero idle polling commands. A separate fast-failing queue connection lets `/api/ingest` persist telemetry and degrade gracefully (`queued: false`) if Redis temporarily disconnects.
 
 ## Project layout
 
@@ -135,8 +139,10 @@ The three workspaces are independently buildable. Domain rules do not import Fas
 ## Validation
 
 ```bash
-npm run check         # Types, unit/integration tests, builds and formatting
+npm run check         # Lint/formatting, types, unit/integration/perf tests, and builds
+npm run lint          # Prettier formatting check on tracked source/config/doc paths
 npm run verify        # Running API, data, WebSocket and dashboard checks
+npm run scenario:load # Multi-device ingestion load test (p50/p95/p99 latency & RPS)
 npm run test:mongo    # Real MongoDB tests; needs MONGODB_TEST_URI (uses a throwaway database)
 npm run format        # Apply consistent formatting
 ```

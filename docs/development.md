@@ -15,19 +15,21 @@ Do not commit `.env`, local installers or connection strings. `.local/` holds ma
 | `npm run dev:dashboard`     | Run only the dashboard on port 3000                                    |
 | `npm run dev:simulator`     | Run only the five-device telemetry generator                           |
 | `npm run scenario:overheat` | Send the longer narrated overheat scenario; writes telemetry/incidents |
-| `npm run check`             | Types, tests, builds and formatting; no running database required      |
-| `npm test`                  | API unit and route integration tests                                   |
+| `npm run scenario:load`     | Run configurable multi-device ingestion load test (p50/p95/p99, RPS)   |
+| `npm run check`             | Lint/formatting, types, tests and builds; no running database required |
+| `npm test`                  | API unit, integration and loopback ingestion performance tests         |
+| `npm run lint`              | Check Prettier formatting across project sources and docs              |
 | `npm run typecheck`         | Check all workspace types without emitting build files                 |
 | `npm run build`             | Produce API/simulator `dist/` and dashboard assets                     |
 | `npm run verify`            | Read-only checks of live dependencies, fresh data and WebSocket        |
 | `npm run format`            | Format supported source, configuration and current documentation       |
-| `npm run format:check`      | Fail on formatting drift                                               |
+| `npm run format:check`      | Fail on formatting drift (ignores `.local/` safely on Windows)         |
 | `npm run seed`              | Delete and replace initial demo devices/rules/alerts/incidents         |
 | `npm run test:mongo`        | Real MongoDB tests in a throwaway database; needs `MONGODB_TEST_URI`   |
 | `npm run redis:local`       | Start Redis 7 in Docker on port 6379 for quota-free rehearsals         |
 | `npm run redis:local:stop`  | Remove the local Redis container                                       |
 
-Run `npm run check` before review. CI executes builds, type checks, tests, formatting and the real MongoDB job, and must fail on a failed check. The manual diagnostic at `packages/api/scripts/dev/debug-threshold.ts` creates a queue job; it is deliberately excluded from routine tests/checks.
+Run `npm run check` before review. CI executes lint (`npm run lint`), type checks, tests, builds and the real MongoDB job, and must fail on a failed check. The manual diagnostic at `packages/api/scripts/dev/debug-threshold.ts` creates a queue job; it is deliberately excluded from routine tests/checks.
 
 ## Configuration and working directories
 
