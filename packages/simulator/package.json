@@ -7,6 +7,7 @@
   "scripts": {
     "dev": "tsx watch src/index.ts",
     "dev:scenario": "tsx src/scenarios/overheat.ts",
+    "scenario:load": "tsx src/scenarios/load-test.ts",
     "build": "tsc",
     "start": "node dist/index.js"
   },

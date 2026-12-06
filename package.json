@@ -23,6 +23,7 @@
     "test:dashboard": "tsc --noEmit -p packages/dashboard/tsconfig.json",
     "verify": "tsx scripts/verify-stack.ts",
     "scenario:overheat": "npm run dev:scenario -w packages/simulator",
+    "scenario:load": "npm run scenario:load -w packages/simulator",
     "docker:up": "docker compose up -d",
     "docker:down": "docker compose down",
     "docker:logs": "docker compose logs -f",
