@@ -1,9 +1,10 @@
-import { Worker } from 'bullmq';
+import { Worker, Job } from 'bullmq';
 import { createRedisConnection } from '../config/redis';
 import { WORKER_TUNING } from '../config/bullmq';
 import { Device } from '../models';
 import { datadogMetrics } from '../config/datadog';
 import { logger } from '../utils/logger';
+import { attachWorkerLifecycle, recordQueueLag } from './dlq';
 
 const OFFLINE_THRESHOLD_MS = 30_000; // 30 seconds without data = offline
 
@@ -19,7 +20,8 @@ export function startDeviceHealthWorker(): Worker {
 
   const worker = new Worker(
     'device-health',
-    async () => {
+    async (job: Job) => {
+      recordQueueLag('device-health', job);
       const now = Date.now();
       const cutoff = new Date(now - OFFLINE_THRESHOLD_MS);
 
@@ -84,9 +86,7 @@ export function startDeviceHealthWorker(): Worker {
     },
   );
 
-  worker.on('failed', (_job, err) => {
-    logger.error('Device health check failed', { error: err.message });
-  });
+  attachWorkerLifecycle(worker, 'device-health');
 
   logger.info('✅ DeviceHealthWorker started');
   return worker;

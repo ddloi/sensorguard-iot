@@ -9,6 +9,7 @@ import { wsManager } from '../utils/websocket';
 import { logger } from '../utils/logger';
 import { selectThreshold } from '../domain/threshold';
 import { isRecoveryConfirmed } from '../domain/recovery';
+import { attachWorkerLifecycle, recordQueueLag } from './dlq';
 
 const RECOVERY_RETRY_DELAY_MS = 8000;
 const MAX_VERIFICATION_ATTEMPTS = 6;
@@ -31,6 +32,7 @@ export function startRemediationWorker(): Worker {
   const worker = new Worker<RemediationJobData>(
     'remediation',
     async (job: Job<RemediationJobData>) => {
+      recordQueueLag('remediation', job);
       const endTimer = startTimer();
       if (job.name === 'auto-remediate') {
         await initiateMitigation(job.data);
@@ -49,12 +51,7 @@ export function startRemediationWorker(): Worker {
     },
   );
 
-  worker.on('failed', (job, err) => {
-    logger.error('Remediation failed', {
-      jobId: job?.id,
-      error: err.message,
-    });
-  });
+  attachWorkerLifecycle(worker, 'remediation');
 
   logger.info('✅ RemediationWorker started');
   return worker;
@@ -82,6 +79,37 @@ function getSimulatedRemediation(sensorType: string): string {
 
 async function initiateMitigation(data: RemediationJobData) {
   const { deviceId, sensorType, value, incidentId, alertId } = data;
+  const existing = await Incident.findById(incidentId);
+  if (
+    existing?.status === 'resolved' ||
+    existing?.timeline?.some((event) => event.event === 'remediation_triggered')
+  ) {
+    logger.info('Mitigation already recorded for incident; ensuring verification job', {
+      deviceId,
+      incidentId,
+    });
+    const { remediationQueue } = getQueues();
+    await remediationQueue.add(
+      'verify-recovery',
+      {
+        deviceId,
+        sensorType,
+        value,
+        incidentId,
+        alertId,
+        remediationAction: existing.resolution || getSimulatedRemediation(sensorType),
+        rootCause: existing.rootCause || getSimulatedRootCause(sensorType),
+      },
+      {
+        delay: RECOVERY_RETRY_DELAY_MS,
+        jobId: `verify-${incidentId}`,
+        removeOnComplete: 100,
+        removeOnFail: 50,
+      },
+    );
+    return;
+  }
+
   logger.info('Remediation started (Stage 1: Mitigation)', {
     deviceId,
     sensorType,

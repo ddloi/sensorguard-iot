@@ -171,6 +171,22 @@ describe('Remediation worker', () => {
       mocks.enqueue.mock.invocationCallOrder[0],
     );
   });
+  it('skips duplicate mitigation updates when remediation_triggered is already recorded', async () => {
+    mocks.findIncident.mockResolvedValueOnce({
+      createdAt: new Date(Date.now() - 10_000),
+      status: 'mitigating',
+      rootCause: 'Bearing lubrication degradation',
+      resolution: null,
+      timeline: [{ event: 'remediation_triggered' }],
+    });
+    await processRecovery({}, 'auto-remediate');
+    expect(mocks.updateIncident).not.toHaveBeenCalled();
+    expect(mocks.enqueue).toHaveBeenCalledWith(
+      'verify-recovery',
+      expect.objectContaining({ incidentId: data.incidentId }),
+      expect.objectContaining({ jobId: 'verify-incident-1' }),
+    );
+  });
   it('resolves with fresh safe evidence and publishes the final status', async () => {
     await processRecovery();
     expect(mocks.updateIncident).toHaveBeenCalledWith(

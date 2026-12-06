@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { DEVICES, DeviceDefinition, SensorDefinition } from './devices';
 import { simulatorConfig, ingestHeaders } from './config';
 
@@ -34,7 +35,10 @@ async function sendReadings(device: DeviceDefinition): Promise<void> {
   try {
     const response = await fetch(`${API_URL}/api/ingest`, {
       method: 'POST',
-      headers: ingestHeaders(),
+      headers: {
+        ...ingestHeaders(),
+        'x-idempotency-key': randomUUID(),
+      },
       body: JSON.stringify({
         deviceId: device.id,
         readings,

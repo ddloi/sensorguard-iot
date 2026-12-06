@@ -16,6 +16,7 @@ export interface IAlert {
     movingAverage5m: number | null;
     trend: 'increasing' | 'decreasing' | 'stable' | 'unknown';
     correlatedAlerts: mongoose.Types.ObjectId[];
+    sourceJobId?: string | null;
   };
 }
 
@@ -50,6 +51,7 @@ const alertSchema = new Schema<IAlertDocument>(
         default: 'unknown',
       },
       correlatedAlerts: [{ type: Schema.Types.ObjectId }],
+      sourceJobId: { type: String, default: null },
     },
   },
   {
@@ -61,5 +63,7 @@ const alertSchema = new Schema<IAlertDocument>(
 alertSchema.index({ deviceId: 1, status: 1, createdAt: -1 });
 // For dashboard: recent alerts sorted by time
 alertSchema.index({ status: 1, createdAt: -1 });
+// Deduplicate retried alert-process jobs
+alertSchema.index({ 'metadata.sourceJobId': 1 }, { sparse: true });
 
 export const Alert = mongoose.model<IAlertDocument>('Alert', alertSchema, 'alerts');

@@ -9,6 +9,7 @@ import { datadogMetrics } from '../config/datadog';
 import { wsManager } from '../utils/websocket';
 import { logger } from '../utils/logger';
 import { RateLimiter } from '../utils/rate-limit';
+import { withTimeout } from '../utils/timeout';
 
 interface DeviceContext {
   location: string;
@@ -30,9 +31,24 @@ const DEVICE_CONTEXT_TTL_MS = 5_000;
 // Threshold edits take effect on the ingest filter within this window.
 const THRESHOLD_CACHE_TTL_MS = 30_000;
 const LAST_SEEN_THROTTLE_MS = 15_000; // Throttle lastSeen updates to once every 15s per device
+const IDEMPOTENCY_TTL_MS = 5 * 60_000;
+const MAX_IDEMPOTENCY_ENTRIES = 5000;
+const QUEUE_ENQUEUE_TIMEOUT_MS = 2500;
+
+interface IdempotencyEntry {
+  promise: Promise<IngestResult>;
+  expiresAt: number;
+}
 
 export type IngestResult =
-  | { status: 'ok'; deviceId: string; readingsCount: number; timestamp: string; queued: boolean }
+  | {
+      status: 'ok';
+      deviceId: string;
+      readingsCount: number;
+      timestamp: string;
+      queued: boolean;
+      deduplicated?: boolean;
+    }
   | { status: 'not_found'; deviceId: string };
 
 const SHA256_PREFIX = 'sha256:';
@@ -106,6 +122,34 @@ export async function ingestRoutes(fastify: FastifyInstance) {
     maxRequests: env.INGEST_DEVICE_RATE_LIMIT_MAX ?? 120,
     maxEntries: 5000,
   });
+  const idempotencyCache = new Map<string, IdempotencyEntry>();
+
+  function resolveIdempotencyKey(
+    headerValue: unknown,
+    bodyKey: string | undefined,
+  ): string | undefined {
+    const raw =
+      typeof headerValue === 'string' && headerValue.trim().length > 0
+        ? headerValue.trim()
+        : bodyKey;
+    if (!raw || raw.length > 128) return undefined;
+    return raw;
+  }
+
+  function setIdempotencyEntry(key: string, entry: IdempotencyEntry): void {
+    const nowMs = Date.now();
+    if (!idempotencyCache.has(key) && idempotencyCache.size >= MAX_IDEMPOTENCY_ENTRIES) {
+      for (const [k, existing] of idempotencyCache) {
+        if (nowMs >= existing.expiresAt) idempotencyCache.delete(k);
+      }
+      while (idempotencyCache.size >= MAX_IDEMPOTENCY_ENTRIES) {
+        const oldestKey = idempotencyCache.keys().next().value;
+        if (oldestKey === undefined) break;
+        idempotencyCache.delete(oldestKey);
+      }
+    }
+    idempotencyCache.set(key, entry);
+  }
 
   fastify.post('/api/ingest', async (request, reply) => {
     const ipLimit = ipLimiter.consume(`ip:${request.ip}`);
@@ -145,9 +189,49 @@ export async function ingestRoutes(fastify: FastifyInstance) {
         .send({ error: 'Device rate limit exceeded' });
     }
 
+    const idempotencyKey = resolveIdempotencyKey(
+      request.headers['x-idempotency-key'] ?? request.headers['idempotency-key'],
+      parseResult.data.idempotencyKey,
+    );
+    const cacheKey = idempotencyKey ? `${parseResult.data.deviceId}:${idempotencyKey}` : undefined;
+
+    if (cacheKey) {
+      const existing = idempotencyCache.get(cacheKey);
+      if (existing && Date.now() < existing.expiresAt) {
+        try {
+          const cachedResult = await existing.promise;
+          if (cachedResult.status === 'not_found') {
+            return reply
+              .status(404)
+              .send({ error: 'Device ' + cachedResult.deviceId + ' not found' });
+          }
+          datadogMetrics.increment('sensor.ingest.deduplicated', 1, [
+            `device:${parseResult.data.deviceId}`,
+          ]);
+          return reply
+            .status(200)
+            .header('X-RateLimit-Limit', String(deviceLimit.limit))
+            .header('X-RateLimit-Remaining', String(deviceLimit.remaining))
+            .send({ ...cachedResult, deduplicated: true });
+        } catch {
+          idempotencyCache.delete(cacheKey);
+        }
+      } else if (existing) {
+        idempotencyCache.delete(cacheKey);
+      }
+    }
+
     try {
-      const result = await ingestTelemetry(parseResult.data);
+      const workPromise = ingestTelemetry(parseResult.data);
+      if (cacheKey) {
+        setIdempotencyEntry(cacheKey, {
+          promise: workPromise,
+          expiresAt: Date.now() + IDEMPOTENCY_TTL_MS,
+        });
+      }
+      const result = await workPromise;
       if (result.status === 'not_found') {
+        if (cacheKey) idempotencyCache.delete(cacheKey);
         return reply.status(404).send({ error: 'Device ' + result.deviceId + ' not found' });
       }
       return reply
@@ -156,6 +240,7 @@ export async function ingestRoutes(fastify: FastifyInstance) {
         .header('X-RateLimit-Remaining', String(deviceLimit.remaining))
         .send(result);
     } catch (error) {
+      if (cacheKey) idempotencyCache.delete(cacheKey);
       logger.error('Ingest failed', {
         deviceId: parseResult.data.deviceId,
         error: error instanceof Error ? error.message : String(error),
@@ -167,6 +252,7 @@ export async function ingestRoutes(fastify: FastifyInstance) {
 
 /** Store, broadcast and (when needed) queue one validated batch. Shared by ingest and demo. */
 export async function ingestTelemetry(payload: IngestPayload): Promise<IngestResult> {
+  const startedAt = Date.now();
   const { deviceId, readings } = payload;
   const now = new Date();
   const device = await getDeviceContext(deviceId);
@@ -175,6 +261,9 @@ export async function ingestTelemetry(payload: IngestPayload): Promise<IngestRes
   await persistReadings(payload, { location: device.location, timestamp: now });
   const queued = await dispatchReadings(payload, device, now);
   datadogMetrics.increment('sensor.ingest.count', readings.length, [`device:${deviceId}`]);
+  datadogMetrics.histogram('sensor.ingest.duration', Date.now() - startedAt, [
+    `device:${deviceId}`,
+  ]);
 
   return {
     status: 'ok',
@@ -280,20 +369,34 @@ async function dispatchReadings(
   deviceContextCache.delete(deviceId);
 
   const { thresholdQueue } = getQueues();
-  await thresholdQueue.add(
-    `check-${deviceId}`,
-    {
+  try {
+    await withTimeout(
+      () =>
+        thresholdQueue.add(
+          `check-${deviceId}`,
+          {
+            deviceId,
+            readings: readings.map((r) => ({
+              ...r,
+              timestamp: now.toISOString(),
+              location: device.location,
+            })),
+          },
+          {
+            removeOnComplete: 100, // Keep last 100 completed jobs
+            removeOnFail: 50,
+          },
+        ),
+      QUEUE_ENQUEUE_TIMEOUT_MS,
+      'Threshold queue enqueue timed out',
+    );
+    return true;
+  } catch (error) {
+    datadogMetrics.increment('queue.enqueue.failed', 1, ['queue:threshold-check']);
+    logger.warn('Threshold queue unavailable; readings stored without queueing', {
       deviceId,
-      readings: readings.map((r) => ({
-        ...r,
-        timestamp: now.toISOString(),
-        location: device.location,
-      })),
-    },
-    {
-      removeOnComplete: 100, // Keep last 100 completed jobs
-      removeOnFail: 50,
-    },
-  );
-  return true;
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return false;
+  }
 }

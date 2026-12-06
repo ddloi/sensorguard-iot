@@ -7,6 +7,7 @@ import { getQueues } from '../queues';
 import { datadogMetrics, sendDatadogLog, startTimer } from '../config/datadog';
 import { wsManager } from '../utils/websocket';
 import { logger } from '../utils/logger';
+import { attachWorkerLifecycle, recordQueueLag } from './dlq';
 
 const REMEDIATION_DELAY_MS = 5000;
 
@@ -25,8 +26,9 @@ export function startAlertWorker(): Worker {
   const worker = new Worker<AlertJobData>(
     'alert-process',
     async (job: Job<AlertJobData>) => {
+      recordQueueLag('alert-process', job);
       const endTimer = startTimer();
-      await processAlert(job.data);
+      await processAlert(job.data, job.id);
 
       endTimer('queue.job.duration', { queue: 'alert-process' });
     },
@@ -37,19 +39,32 @@ export function startAlertWorker(): Worker {
     },
   );
 
-  worker.on('failed', (job, err) => {
-    logger.error('Alert processing failed', {
-      jobId: job?.id,
-      error: err.message,
-    });
-  });
+  attachWorkerLifecycle(worker, 'alert-process');
 
   logger.info('✅ AlertWorker started');
   return worker;
 }
 
-async function processAlert(data: AlertJobData) {
+async function processAlert(data: AlertJobData, sourceJobId?: string) {
   const { deviceId, sensorType, value, thresholdValue, severity } = data;
+
+  if (sourceJobId && typeof Alert.findOne === 'function') {
+    const existingAlert = await Alert.findOne({ 'metadata.sourceJobId': sourceJobId }).lean();
+    if (existingAlert) {
+      logger.info('Skipping duplicate alert job execution', {
+        sourceJobId,
+        alertId: existingAlert._id,
+        deviceId,
+      });
+      if (severity === 'critical') {
+        await handleCriticalAlert(data, {
+          alertId: existingAlert._id,
+          message: existingAlert.message,
+        });
+      }
+      return;
+    }
+  }
 
   const message = `${severity.toUpperCase()}: ${sensorType} on ${deviceId} = ${value} (threshold: ${thresholdValue})`;
 
@@ -65,6 +80,7 @@ async function processAlert(data: AlertJobData) {
       movingAverage5m: null,
       trend: 'unknown',
       correlatedAlerts: [],
+      sourceJobId: sourceJobId ?? null,
     },
   });
 
@@ -123,9 +139,9 @@ async function handleCriticalAlert(
   }).sort({ createdAt: -1 });
 
   if (activeIncident) {
-    // Deduplicate incident: append to existing timeline without spawning duplicate remediation
+    // Deduplicate incident: append to existing timeline without spawning duplicate remediation or duplicate alertId on retry
     await Incident.updateOne(
-      { _id: activeIncident._id },
+      { _id: activeIncident._id, 'timeline.alertId': { $ne: alertId } },
       {
         $push: {
           timeline: {

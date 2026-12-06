@@ -3,8 +3,8 @@ import cors from '@fastify/cors';
 import websocket from '@fastify/websocket';
 import mongoose from 'mongoose';
 import { env } from './config/env';
-import { connectDatabase } from './config/database';
-import { initQueues, getQueues } from './queues';
+import { connectDatabase, disconnectDatabase } from './config/database';
+import { initQueues, getQueues, closeQueues } from './queues';
 import { startThresholdWorker } from './workers/threshold.worker';
 import { startAlertWorker } from './workers/alert.worker';
 import { startRemediationWorker } from './workers/remediation.worker';
@@ -18,7 +18,12 @@ import { websocketRoutes } from './routes/ws';
 import { demoRoutes } from './routes/demo';
 import { registerDashboard } from './routes/dashboard';
 import { logger } from './utils/logger';
-import { getRedisConnection } from './config/redis';
+import {
+  disconnectRedis,
+  getQueueConnection,
+  getRedisConnection,
+  waitForRedisReady,
+} from './config/redis';
 import { getServiceHealth } from './services/health';
 
 export async function buildServer() {
@@ -64,10 +69,12 @@ export async function buildServer() {
 
   initQueues();
 
-  startThresholdWorker();
-  startAlertWorker();
-  startRemediationWorker();
-  startDeviceHealthWorker();
+  const workers = [
+    startThresholdWorker(),
+    startAlertWorker(),
+    startRemediationWorker(),
+    startDeviceHealthWorker(),
+  ];
 
   await fastify.register(ingestRoutes);
   await fastify.register(deviceRoutes);
@@ -79,18 +86,54 @@ export async function buildServer() {
   // Called directly (not as a plugin) so the SPA not-found handler applies to the root.
   if (env.SERVE_DASHBOARD === 'true') await registerDashboard(fastify);
 
-  const { deviceHealthQueue } = getQueues();
-  await deviceHealthQueue.add(
-    'health-check',
-    {},
-    {
-      repeat: { every: 30_000 }, // Every 30 seconds
-      removeOnComplete: 10,
-      removeOnFail: 5,
-    },
-  );
+  const scheduleDeviceHealthCheck = async () => {
+    const { deviceHealthQueue } = getQueues();
+    await deviceHealthQueue.add(
+      'health-check',
+      {},
+      {
+        repeat: { every: 30_000 }, // Every 30 seconds
+        removeOnComplete: 10,
+        removeOnFail: 5,
+      },
+    );
+    logger.info('✅ Repeatable device health check scheduled (every 30s)');
+  };
 
-  logger.info('✅ Repeatable device health check scheduled (every 30s)');
+  const queueConn = getQueueConnection();
+  const ready = await waitForRedisReady(queueConn, 5000);
+  if (ready) {
+    try {
+      await scheduleDeviceHealthCheck();
+    } catch (error) {
+      logger.warn('Failed to schedule initial device health check; will retry on Redis ready', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      queueConn.once('ready', () => {
+        void scheduleDeviceHealthCheck().catch((err) => {
+          logger.warn('Retry scheduling device health check failed', {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        });
+      });
+    }
+  } else {
+    logger.warn('Redis unavailable at startup; deferring device health schedule until ready');
+    queueConn.once('ready', () => {
+      void scheduleDeviceHealthCheck().catch((err) => {
+        logger.warn('Deferred device health check scheduling failed', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+    });
+  }
+
+  fastify.addHook('onClose', async () => {
+    await Promise.allSettled(workers.map((worker) => worker.close()));
+    await closeQueues();
+    await disconnectRedis();
+    await disconnectDatabase();
+  });
 
   return fastify;
 }
@@ -108,12 +151,25 @@ export async function startServer() {
     process.exit(1);
   }
 
+  let shuttingDown = false;
   const signals: NodeJS.Signals[] = ['SIGINT', 'SIGTERM'];
   for (const signal of signals) {
     process.on(signal, async () => {
+      if (shuttingDown) return;
+      shuttingDown = true;
       logger.info(`Received ${signal}, shutting down...`);
-      await fastify.close();
-      process.exit(0);
+      const forceTimer = setTimeout(() => process.exit(1), 10_000);
+      forceTimer.unref();
+      try {
+        await fastify.close();
+        clearTimeout(forceTimer);
+        process.exit(0);
+      } catch (err) {
+        logger.error('Error during graceful shutdown', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+        process.exit(1);
+      }
     });
   }
 }

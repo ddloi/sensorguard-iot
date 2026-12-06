@@ -7,6 +7,7 @@ import { datadogMetrics, startTimer } from '../config/datadog';
 import { logger } from '../utils/logger';
 import { selectThreshold, findThresholdViolation } from '../domain/threshold';
 import { wsManager } from '../utils/websocket';
+import { attachWorkerLifecycle, recordQueueLag } from './dlq';
 
 const ALERT_DEBOUNCE_MS = 10_000;
 
@@ -27,6 +28,7 @@ export function startThresholdWorker(): Worker {
   const worker = new Worker<ThresholdJobData>(
     'threshold-check',
     async (job: Job<ThresholdJobData>) => {
+      recordQueueLag('threshold-check', job);
       const endTimer = startTimer();
       const { deviceId, readings } = job.data;
 
@@ -74,12 +76,7 @@ export function startThresholdWorker(): Worker {
     logger.debug('Threshold check completed', { jobId: job.id });
   });
 
-  worker.on('failed', (job, err) => {
-    logger.error('Threshold check failed', {
-      jobId: job?.id,
-      error: err.message,
-    });
-  });
+  attachWorkerLifecycle(worker, 'threshold-check');
 
   logger.info('✅ ThresholdWorker started');
   return worker;

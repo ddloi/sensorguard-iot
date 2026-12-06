@@ -179,6 +179,30 @@ describe('POST /api/ingest', () => {
       await limitedApp.close();
     }
   });
+
+  it('deduplicates repeated batches with the same x-idempotency-key', async () => {
+    const first = await post('MOTOR-IDEM1', 61.5, { 'x-idempotency-key': 'batch-abc-1' });
+    const second = await post('MOTOR-IDEM1', 61.5, { 'x-idempotency-key': 'batch-abc-1' });
+
+    expect(first.statusCode).toBe(200);
+    expect(first.json().deduplicated).toBeUndefined();
+    expect(second.statusCode).toBe(200);
+    expect(second.json()).toMatchObject({
+      status: 'ok',
+      deviceId: 'MOTOR-IDEM1',
+      readingsCount: 1,
+      deduplicated: true,
+    });
+    expect(mocks.insertMany).toHaveBeenCalledOnce();
+  });
+
+  it('degrades gracefully when threshold queue is unavailable during Redis outage', async () => {
+    mocks.enqueue.mockRejectedValueOnce(new Error('Redis connection is closed'));
+    const res = await post('MOTOR-REDIS1', 95);
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({ status: 'ok', deviceId: 'MOTOR-REDIS1', queued: false });
+    expect(mocks.insertMany).toHaveBeenCalledOnce();
+  });
 });
 
 describe('POST /api/demo/overheat', () => {

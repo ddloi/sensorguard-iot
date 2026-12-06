@@ -3,6 +3,7 @@ import { selectThreshold } from '../domain/threshold';
 import { Alert, Device, Incident, Threshold } from '../models';
 import { getQueues } from '../queues';
 import { wsManager } from '../utils/websocket';
+import { withTimeout } from '../utils/timeout';
 
 type RecoveryRecheckErrorCode =
   | 'not_found'
@@ -93,24 +94,29 @@ export async function requestRecoveryRecheck(incidentId: string) {
 
   const verificationRun = randomUUID();
   try {
-    await getQueues().remediationQueue.add(
-      'verify-recovery',
-      {
-        deviceId: incident.deviceId,
-        sensorType: alerts[0].sensorType,
-        value: alerts[0].triggerValue,
-        incidentId,
-        alertId: alerts[0]._id.toString(),
-        remediationAction: incident.resolution || undefined,
-        rootCause: incident.rootCause || undefined,
-        verificationAttempt: 0,
-        verificationRun,
-      },
-      {
-        jobId: `verify-${incidentId}-${verificationRun}`,
-        removeOnComplete: 100,
-        removeOnFail: 50,
-      },
+    await withTimeout(
+      () =>
+        getQueues().remediationQueue.add(
+          'verify-recovery',
+          {
+            deviceId: incident.deviceId,
+            sensorType: alerts[0].sensorType,
+            value: alerts[0].triggerValue,
+            incidentId,
+            alertId: alerts[0]._id.toString(),
+            remediationAction: incident.resolution || undefined,
+            rootCause: incident.rootCause || undefined,
+            verificationAttempt: 0,
+            verificationRun,
+          },
+          {
+            jobId: `verify-${incidentId}-${verificationRun}`,
+            removeOnComplete: 100,
+            removeOnFail: 50,
+          },
+        ),
+      3000,
+      'Verification queue enqueue timed out',
     );
   } catch {
     await Incident.updateOne(
